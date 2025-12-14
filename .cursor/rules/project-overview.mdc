@@ -1,0 +1,101 @@
+---
+alwaysApply: true
+---
+AI Resilience Audit PRD for Cursor (Execution Build)
+1. Product Summary & Goal
+The goal is to build the minimum viable product (MVP) for the AI Resilience Audit (ai-proof.ai). The system provides a personalized, 5-part career strategy report by analyzing the user's CV and daily tasks using AI. The entire system must be automated, utilizing a funnel strategy: Free Score $\rightarrow$ Paid Audit ($\text{£39}$) $\rightarrow$ Digital Upsells ($\text{£99}$, $\text{£19/mo}$).
+Target Stack: Next.js 14 App Router, Drizzle ORM, Supabase (Postgres), Clerk.dev, Stripe (Checkout & Webhooks), GPT-4o Mini.
+2. Database Schema (Drizzle ORM Definition)
+The system requires two core tables: users (linked to Clerk for authentication and purchase tracking) and audits (for core product storage).
+
+TypeScript
+
+
+// /db/schema.ts
+import { pgTable, uuid, text, jsonb, numeric, timestamp, varchar, boolean, index } from 'drizzle-orm/pg-core';
+import { sql } from 'drizzle-orm';
+
+// 1. User Profile Table (Linked to Clerk & Stripe)
+// RLS Policy: Users can only read/write their own record (id = auth.uid())
+export const users = pgTable('users', {
+  id: text('id').primaryKey(), // Clerk userId
+  email: varchar('email', { length: 255 }).notNull().unique(),
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  // Funnel tracking flags:
+  hasPurchasedAudit: boolean('has_purchased_audit').default(false), // Tracks £39 purchase
+  unlockedCvKit: boolean('unlocked_cv_kit').default(false), // Tracks £99 purchase
+  isProSubscriber: boolean('is_pro_subscriber').default(false), // Tracks £19/mo subscription
+  stripeCustomerId: varchar('stripe_customer_id', { length: 255 }), // Critical for billing portal
+  stripeSubscriptionId: varchar('stripe_subscription_id', { length: 255 }),
+});
+
+// 2. Audits Table (The Core Product Storage)
+// RLS Policy: Users can only read/write their own record (userId = auth.uid())
+export const audits = pgTable('audits', {
+  id: uuid('id').primaryKey().defaultRandom(),
+  userId: text('user_id').notNull().references(() => users.id), // Owner
+  status: varchar('status', { length: 50 }).default('pending_payment'), // pending_payment, paid, processing, complete
+  riskScore: numeric('risk_score', { precision: 5, scale: 2 }), // The free score
+  rawTasksInput: text('raw_tasks_input'), // Submitted tasks
+  rawCvInput: text('raw_cv_input'), // Submitted CV text
+  // The 5-part final report content (JSONB stores the structured data)
+  reportContent: jsonb('report_content').$type<{
+    vulnerabilityMap: string;
+    collaborationStrategy: string;
+    curriculum: string;
+    cvRetrofit: string;
+    futureRoles: string;
+  }>(),
+  paymentId: varchar('payment_id', { length: 255 }), // Stripe session/charge ID
+  createdAt: timestamp('created_at').defaultNow().notNull(),
+  completedAt: timestamp('completed_at'),
+}, (table) => ({
+  userIdx: index('audits_user_idx').on(table.userId),
+  statusIdx: index('audits_status_idx').on(table.status),
+}));
+
+
+3. Core Server Actions & Funnel Flow
+3.1. Feature: Lead Magnet & Auth (Free Exposure Score)
+Endpoint: Server Action startFreeAudit(jobTitle: string, industry: string)
+Logic: Requires Clerk.auth().userId. On first run, inserts user into users table. Calls GPT-4o Mini (simple prompt) to generate a generic riskScore. Saves score to a new audit record (status: free_score_generated).
+UI: Renders the $\text{X\%}$ score and prompts the user to submit the full data for the paid audit.
+3.2. Feature: Paid Audit Submission & Checkout ($\text{£39}$)
+Endpoint: Server Action submitFullAudit(tasks: string, cv: string)
+Logic: Requires authenticated user. Saves full tasks and cv input into the user's latest audit record (status: pending_payment).
+Redirect: Calls internal API route to initiate the Stripe Checkout session.
+API Route: /api/checkout (Creates Stripe Session)
+Purpose: Handles the creation of Stripe Checkout Sessions for all single-purchase products ($\text{£39}$ Audit, $\text{£99}$ CV Kit).
+Data: Receives auditId, userId, and priceId (for the product).
+Stripe: Creates a checkout.session. Embeds the auditId and userId in the metadata.
+Response: Returns the Stripe Checkout URL.
+3.3. Feature: Payment Webhook & Content Unlocking (CRITICAL)
+API Route: /api/webhooks/stripe
+Security: Must verify the Stripe Signature header.
+Event Handling: Listens for checkout.session.completed (for one-time purchases) and customer.subscription.* (for recurring).
+Logic (Audit Purchase): If the purchase is the $\text{£39}$ Audit, extracts auditId and userId from metadata.
+Updates the audits table: sets status to paid.
+Updates the users table: sets hasPurchasedAudit = true.
+Logic (Upsell Purchase): If the purchase is the $\text{£99}$ CV Kit, updates the users table: sets unlockedCvKit = true.
+Logic (Subscription): Updates the users table: sets isProSubscriber = true and saves stripeSubscriptionId.
+3.4. Feature: Automated Audit Processing (Cron Job)
+Endpoint: Serverless function/API Route (e.g., /api/cron/process-audit) triggered by Vercel Cron.
+Security: Must be protected by a Bearer Token/CRON_SECRET.
+Logic: Selects all audits where status = paid. Updates status to processing.
+AI Execution: Executes the $\mathbf{Master Prompt}$ against the stored rawTasksInput and rawCvInput.
+Master Prompt Structure (The 5 Outputs): The prompt must strictly enforce the generation of a JSON object containing the five sections: vulnerabilityMap, collaborationStrategy, curriculum, cvRetrofit, and futureRoles.
+Database: Saves the structured JSON output to the reportContent field and sets status to complete.
+4. UI/Front-End Structure
+/ (Landing Page): Public access. Renders the headline, CTA, and the free "Job Title/Industry" input form linked to the startFreeAudit action.
+/dashboard: Private access (Clerk protected). Displays the user's Exposure Score and CTA to proceed to the paid form.
+/audit/submit: Private access. Renders the two-step input form (Tasks + CV). Submission calls submitFullAudit.
+/audit/[id]: Private access. The core product page.
+If status is pending_payment or paid: Show "Processing" message.
+If status is complete: Renders the full 5-part report content from the database. Displays prominent links to the Phase 2 Upsells (CV Kit, Accelerator).
+/resources/cv-kit: Private access. Only visible if users.unlockedCvKit = true. Renders the downloadable digital products.
+5. Implementation Notes & Constraints
+OpenAI Dependency: The openai NPM package must be installed and the OPENAI_API_KEY set in the environment.
+Stripe Integration: Requires STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET, and product/price IDs for all three tiers ($\text{£39}$ Audit, $\text{£99}$ Kit, $\text{£19/mo}$ Subscription).
+Clerk & Supabase Sync: Clerk webhooks or manual database insertion is required to ensure the users table is populated upon Clerk sign-up.
+Security (RLS): RLS policies are mandatory on the users and audits tables to prevent users from accessing or modifying data they do not own.
+[End of PRD]
